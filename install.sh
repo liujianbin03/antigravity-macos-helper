@@ -80,7 +80,7 @@ mkdir -p "$SHARE_DIR" "$LAUNCH_AGENTS_DIR"
 if [ -f "$SCRIPT_DIR/sni_proxy.py" ]; then
     install -m 0755 "$SCRIPT_DIR/sni_proxy.py" "$SHARE_DIR/sni_proxy.py"
 else
-    curl -fsSL "https://raw.githubusercontent.com/DreamerFish/antigravity-macos-helper/main/sni_proxy.py" \
+    curl -fsSL "https://raw.githubusercontent.com/liujianbin03/antigravity-macos-helper/main/sni_proxy.py" \
         -o "$SHARE_DIR/sni_proxy.py"
     chmod +x "$SHARE_DIR/sni_proxy.py"
 fi

@@ -18,7 +18,7 @@
 在终端执行以下命令即可完成下载、签名修复、日志关联与后台开机自启服务配置：
 
 ```bash
-git clone https://github.com/DreamerFish/antigravity-macos-helper.git
+git clone https://github.com/liujianbin03/antigravity-macos-helper.git
 cd antigravity-macos-helper
 bash install.sh
 ```
@@ -26,7 +26,7 @@ bash install.sh
 或者直接单行命令运行：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/DreamerFish/antigravity-macos-helper/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/liujianbin03/antigravity-macos-helper/main/install.sh | bash
 ```
 
 ### 首次安装后只需点一次：
