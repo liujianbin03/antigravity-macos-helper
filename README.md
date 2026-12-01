@@ -37,6 +37,26 @@ curl -fsSL https://raw.githubusercontent.com/liujianbin03/antigravity-macos-help
 
 ---
 
+## 故障排除
+
+### 之前可用，突然报 `400 User location is not supported`
+
+如果 Antigravity 提示重试或新开对话，先查看 `~/Library/Logs/Antigravity/language_server.log`。如果其中有 `User location is not supported`，再查看最近的转发日志：
+
+```bash
+tail -n 60 "$HOME/.local/share/agunlocker/forwarder.log"
+```
+
+如果日志显示自定义代理（`свой прокси`）响应超时，随后路由切到了直连（`напрямую`），等正在运行的请求结束后，重启 AI Unlocker 的本地转发服务，让它重新选择线路：
+
+```bash
+launchctl kickstart -k "gui/$(id -u)/com.agunlocker.proxy"
+```
+
+看到转发日志重新选中 `свой прокси` 后，回到原对话点「重试」。这套步骤已在 Antigravity 2.36.0 的 macOS 桌面端验证，模型成功返回了回复。如果转发器反复切回直连，记下报错时间，并在提交 Issue 时附上故障前后的脱敏日志。
+
+---
+
 ## AI Unlocker 俄语界面中文对照指南
 
 ### 1. 左侧导航栏
