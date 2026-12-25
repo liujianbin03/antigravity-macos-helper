@@ -37,9 +37,13 @@ Antigravity language_server
 - `cloudcode-pa.googleapis.com:443`
 - `aicode.googleapis.com:443`
 
-安装程序将 AI Unlocker 的 `debug_route` 设为 `own`，关闭 VPN 自动选路，并禁用该版本可用于直连兜底的 DNS 提供者。其他域名继续按原有方式连接。macOS 到中继的网络路径仍由系统路由决定，在企业网络中这段连接可能经过 VPN 隧道。
+安装程序将 AI Unlocker 的 `debug_route` 设为 `own`，关闭 VPN 自动选路，并禁用该版本可用于直连兜底的 DNS 提供者。本地中继端口仅接受上述三个域名的 443 连接，其他目标返回 403。这个限制只适用于经过该端口的流量。macOS 到中继的网络路径仍由系统路由决定，在企业网络中这段连接可能经过 VPN 隧道。
 
-Helper 在 7 个已配置的 GeoHide 中继之间选择，分别记录每个目标域名最近成功的节点。建立 TCP 连接时错开尝试多个节点。初始 TLS 握手超时或收到致命告警时，代理可以换节点重试完整且可安全重发的 ClientHello。代理不会重放已经发送的模型请求。已建立的会话中断后，由客户端决定是否重新发起请求。[GeoHide 节点清单](https://github.com/Internet-Helper/GeoHideDNS/blob/main/hosts/eu/hosts#L1-L20)
+Helper 按目标域名独立评估 4 个 GeoHide 中继。活跃期间每 5 分钟验证 TLS 证书并测量握手耗时，连续空闲 15 分钟后暂停探测。探测只进行 TLS 握手，不发送账号或对话内容。证书异常的节点需通过后续验证才能重新参与选路。没有可用中继时返回 502，不回退直连。
+
+macOS 每 5 秒检查上传队列和重传。发送队列持续积压且有效上传低于 16 KiB/s 或重传占比超过 15% 时，连续两个异常采样会让节点暂停接收新连接 10 分钟。连续六个异常采样后，如果有效上传仍低于 8 KiB/s 且有近期通过验证的备用节点，代理会断开该连接。客户端可能需要手动重试。单纯等待模型回复不会触发这项检测。
+
+建立 TCP 连接时错开尝试多个节点。初始 TLS 握手超时或收到致命告警时，代理可以换节点重试完整且可安全重发的 ClientHello。代理不会重放已经发送的模型请求。已建立的会话中断后，由客户端决定是否重新发起请求。[GeoHide 节点清单](https://github.com/Internet-Helper/GeoHideDNS/blob/main/hosts/eu/hosts#L1-L20)
 
 ## 故障排除
 

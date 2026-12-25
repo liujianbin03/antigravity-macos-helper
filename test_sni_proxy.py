@@ -203,14 +203,12 @@ class RelayTests(unittest.TestCase):
         self.finish(client)
         self.assertEqual(self.calls, [(ip,443) for ip in NODES])
 
-    def test_non_gate_passes_early_data_once(self):
-        one, remote = self.pair()
-        client = self.start([one])
+    def test_non_gate_rejected_without_dialing(self):
+        client = self.start([])
         client.sendall(request('other.example:1234') + b'first')
-        self.assertEqual(read_n(client, len(proxy.ESTABLISHED)), proxy.ESTABLISHED)
-        self.assertEqual(read_n(remote,5), b'first')
+        self.assertIn(b'403 Forbidden', client.recv(512))
         self.finish(client)
-        self.assertEqual(self.calls, [('other.example',1234)])
+        self.assertEqual(self.calls, [])
 
     def test_gate_nonstandard_port_rejected(self):
         client = self.start([])

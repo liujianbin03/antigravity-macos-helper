@@ -9,6 +9,9 @@ import os
 import select
 import selectors
 import socket
+import ssl
+import struct
+import sys
 import threading
 import time
 from urllib.parse import urlsplit
@@ -22,53 +25,144 @@ GATE_HOSTS = {
     "aicode.googleapis.com",
 }
 # GeoHide EU relay addresses. No lookup of a gate hostname is needed.
-RELAYS = (
-    "5.175.161.40", "45.13.237.213", "37.221.93.141", "31.25.239.132",
-    "143.20.64.192", "5.175.161.3", "37.221.93.128",
-)
+# Verified routes first. Exclude relay with mismatched TLS certificate.
+RELAYS = ("37.221.93.128", "143.20.64.192", "37.221.93.141", "31.25.239.132")
 FIRST_CONNECT_BUDGET = 2.4
-CONNECT_STAGGER = 0.13
+CONNECT_STAGGER = 0.38
 CONNECT_TIMEOUT = 1.5
 HELLO_TIMEOUT = 3.0
 ATTEMPT_BUDGET = 14.0
-COOLDOWN = 60.0
 IDLE_TIMEOUT = 300
 HEADER_LIMIT = 16384
 LOG = logging.getLogger("antigravity.sni_proxy")
 ESTABLISHED = b"HTTP/1.1 200 Connection Established\r\n\r\n"
 
 
+PROBE_INTERVAL = 300
+SAMPLE_INTERVAL = 5
+TLS = ssl.create_default_context()
+
+
 class RelayPool:
-    def __init__(self, addresses):
+    def __init__(self, addresses, host=None):
         self.addresses = tuple(addresses)
-        self.next_index = 0
-        self.preferred = None
-        self.cool_until = {}
+        self.host = host
         self.lock = threading.Lock()
+        self.latency = {}
+        self.verified = {}
+        self.blocked = set()
+        self.cool_until = {}
+        self.preferred = None
+        self.last_use = time.monotonic()
+        self.wake = threading.Event()
 
     def candidates(self):
         with self.lock:
-            i = self.next_index
-            self.next_index = (i + 1) % len(self.addresses)
-            rotated = self.addresses[i:] + self.addresses[:i]
             now = time.monotonic()
-            # Healthy nodes first; if all are cooling, try the oldest failure first.
-            return sorted(rotated, key=lambda ip: (max(now, self.cool_until.get(ip, 0)), ip != self.preferred))
+            if now - self.last_use > 900:
+                self.wake.set()
+            self.last_use = now
+            eligible = [ip for ip in self.addresses if ip not in self.blocked
+                        and self.cool_until.get(ip, 0) <= now]
+            return sorted(eligible, key=lambda ip:
+                          self.latency.get(ip, 1.6) * (0.85 if ip == self.preferred else 1))
 
     def succeeded(self, ip):
         with self.lock:
-            self.preferred = ip
-            self.cool_until.pop(ip, None)
+            if self.cool_until.get(ip, 0) <= time.monotonic() and ip not in self.blocked:
+                self.preferred = ip
 
-    def failed(self, ip, stage):
+    def failed(self, ip, stage, seconds=60):
         with self.lock:
-            self.cool_until[ip] = time.monotonic() + COOLDOWN
+            self.cool_until[ip] = max(self.cool_until.get(ip, 0), time.monotonic() + seconds)
             if self.preferred == ip:
                 self.preferred = None
-        LOG.info("relay=%s stage=%s outcome=failed", ip, stage)
+        LOG.info("host=%s relay=%s stage=%s cooldown=%ds", self.host, ip, stage, seconds)
+
+    def probe(self, ip):
+        start = time.monotonic()
+        try:
+            # Only contact listed IPs. No account data or HTTP request is sent.
+            with socket.create_connection((ip, 443), 3) as raw:
+                raw.settimeout(4)
+                with TLS.wrap_socket(raw, server_hostname=self.host):
+                    pass
+        except ssl.SSLCertVerificationError:
+            with self.lock:
+                self.blocked.add(ip)
+            self.failed(ip, "certificate", 300)
+        except OSError:
+            self.failed(ip, "probe")
+        else:
+            elapsed = time.monotonic() - start
+            with self.lock:
+                self.blocked.discard(ip)
+                self.verified[ip] = time.monotonic()
+                self.latency[ip] = 0.4 * self.latency.get(ip, elapsed) + 0.6 * elapsed
+            LOG.info("host=%s relay=%s tls_ms=%d", self.host, ip, elapsed * 1000)
+
+    def monitor(self):
+        while True:
+            self.wake.clear()
+            if time.monotonic() - self.last_use < 900:
+                workers = [threading.Thread(target=self.probe, args=(ip,), daemon=True)
+                           for ip in self.addresses]
+                for worker in workers:
+                    worker.start()
+                for worker in workers:
+                    worker.join()
+            self.wake.wait(PROBE_INTERVAL)
 
 
-POOLS = {host: RelayPool(RELAYS) for host in GATE_HOSTS}
+POOLS = {host: RelayPool(RELAYS, host) for host in GATE_HOSTS}
+
+
+def tcp_stats(sock):
+    # Darwin netinet/tcp.h TCP_CONNECTION_INFO: snd_sbbytes, srtt, txbytes, retransmitbytes
+    data = sock.getsockopt(socket.IPPROTO_TCP, 0x106, 256)
+    return struct.unpack_from("=I8xI16xQQ", data, 32)
+
+
+def watch_upload(sock, pool, ip, done):
+    if sys.platform != "darwin":
+        return
+    try:
+        prev_q, _, prev_tx, prev_re = tcp_stats(sock)
+        slow = 0
+        last = time.monotonic()
+        while not done.wait(SAMPLE_INTERVAL):
+            q, rtt, tx, re = tcp_stats(sock)
+            now = time.monotonic()
+            sent, retried = tx - prev_tx, re - prev_re
+            speed = max(0, sent - retried) / max(0.001, now - last)
+            loss = retried / max(1, sent)
+            congested = min(prev_q, q) >= 32768 and (speed < 16384 or loss > .15)
+            slow = slow + 1 if congested and now - last < SAMPLE_INTERVAL * 2 else 0
+            prev_q, prev_tx, prev_re, last = q, tx, re, now
+            if slow == 2 or (slow > 2 and slow % 60 == 0):
+                LOG.warning("host=%s relay=%s upload_Bps=%d retx=%.2f queue=%d rtt_ms=%d",
+                            pool.host, ip, speed, loss, q, rtt)
+                pool.failed(ip, "slow-upload", 600)
+            # Do not interrupt inference or normal streaming. Only release a
+            # persistently jammed upload if a verified alternative exists.
+            if slow >= 6 and speed < 8192 and not done.is_set():
+                choices = pool.candidates()
+                if any(other != ip and time.monotonic() - pool.verified.get(other, -1000) < 360
+                       for other in choices):
+                    LOG.warning("host=%s relay=%s stalled-upload close-for-client-retry", pool.host, ip)
+                    sock.shutdown(socket.SHUT_RDWR)
+                    return
+    except (OSError, struct.error):
+        return
+
+
+def tracked_pump(client, upstream, buffered, pool, ip):
+    done = threading.Event()
+    threading.Thread(target=watch_upload, args=(upstream, pool, ip, done), daemon=True).start()
+    try:
+        pump(client, upstream, buffered, pool, ip)
+    finally:
+        done.set()
 
 
 def status(client, code):
@@ -150,7 +244,7 @@ def first_flight(client, buffered):
     return None, bytes(data)
 
 
-def pump(client, upstream, pending):
+def pump(client, upstream, pending, pool, ip):
     # Once application bytes are forwarded, an interrupted stream belongs to
     # the application. Never replay an established tunnel onto another relay.
     client.settimeout(IDLE_TIMEOUT)
@@ -162,11 +256,21 @@ def pump(client, upstream, pending):
         if not ready:
             return
         for source in ready:
-            chunk = source.recv(65536)
+            try:
+                chunk = source.recv(65536)
+            except OSError:
+                if source is upstream:
+                    pool.failed(ip, "upstream-read")
+                raise
             if not chunk:
                 return
             peer = upstream if source is client else client
-            peer.sendall(chunk)
+            try:
+                peer.sendall(chunk)
+            except OSError:
+                if peer is upstream:
+                    pool.failed(ip, "upstream-write")
+                raise
 
 
 def start_connect(ip, port):
@@ -316,8 +420,8 @@ def gate_tunnel(client, buffered, pool):
                     pool.succeeded(ip)
                 # This is the commit point: no retry after delivering server data.
                 client.sendall(reply)
-            LOG.info("relay=%s stage=tunnel outcome=selected", ip)
-            pump(client, upstream, buffered)
+            LOG.info("host=%s relay=%s stage=tunnel outcome=selected", pool.host, ip)
+            tracked_pump(client, upstream, buffered, pool, ip)
             return
     # After a CONNECT 200, the only valid failure signal is a closed tunnel.
     if not established:
@@ -342,14 +446,8 @@ def handle_client(client):
                     return
                 gate_tunnel(client, payload, POOLS[host])
                 return
-            try:
-                upstream = socket.create_connection((host, port), 8.0)
-            except OSError:
-                status(client, b"502 Bad Gateway")
-                return
-            with upstream:
-                client.sendall(ESTABLISHED)
-                pump(client, upstream, payload)
+            # Dedicated AGUnlocker listener: no direct egress, including unknown hosts.
+            status(client, b"403 Forbidden")
         except (EOFError, OSError):
             return
 
@@ -370,6 +468,9 @@ def main():
         server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         server.bind((LISTEN_HOST, args.port))
         server.listen(128)
+        for pool in POOLS.values():
+            threading.Thread(target=pool.monitor, daemon=True).start()
+        LOG.info("relay-only adaptive routing started")
         while True:
             client, _ = server.accept()
             threading.Thread(target=handle_client, args=(client,), daemon=True).start()
